@@ -92,15 +92,19 @@ static void onBLECommand(const char* cmd) {
     DeviceStateManager_onEvent(EVT_BLE_START_MEASURE);
   } else if (strcmp(cmd, CMD_START_WORKOUT) == 0 || strcmp(cmd, CMD_WORKOUT_START) == 0) {
     lastWorkoutEndTime = 0;  // Bài tập mới: bỏ thời gian hồi phục của bài trước
+    AccelManager_resetStepCount();
     DeviceStateManager_onEvent(EVT_BLE_START_WORKOUT);
   } else if (strcmp(cmd, CMD_WORKOUT_PAUSE) == 0) {
     Serial.println("[WORKOUT] Tạm dừng đo nhịp tim & đếm bước");
+    AccelManager_setStepCountingPaused(true);
     BLEManager_sendEvent(ACK_WORKOUT_PAUSE);
   } else if (strcmp(cmd, CMD_WORKOUT_RESUME) == 0) {
     Serial.println("[WORKOUT] Tiếp tục đo nhịp tim");
+    AccelManager_setStepCountingPaused(false);
     BLEManager_sendEvent(ACK_WORKOUT_RESUME);
   } else if (strcmp(cmd, CMD_WORKOUT_STOP) == 0) {
     Serial.println("[WORKOUT] Kết thúc phiên tập luyện, bắt đầu 10 phút hồi phục tim tĩnh");
+    AccelManager_setStepCountingPaused(false);
     lastWorkoutEndTime = millis();
     BLEManager_sendEvent(ACK_WORKOUT_STOP);
     requestMode(MODE_IDLE);

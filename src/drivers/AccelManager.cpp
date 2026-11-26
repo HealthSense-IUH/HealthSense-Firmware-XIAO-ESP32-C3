@@ -12,14 +12,17 @@ static bool mpuReady = false;
 static volatile bool isMoving = false;
 static uint8_t motionStatus;
 
-// Đếm bước (peak detection trên độ lớn gia tốc)
+// Đếm bước (peak-trough detection trên độ lớn gia tốc, không bị kẹt khi nghỉ > 1.2s)
 #define PEDOMETER_SAMPLE_MS   40      // 25Hz
-#define STEP_PEAK_MS2         12.2f   // ~2,4 m/s² trên trọng lực 9,8 m/s²
-#define STEP_MIN_INTERVAL_MS  280
-#define STEP_MAX_INTERVAL_MS  1200
+#define STEP_PEAK_MS2         12.0f   // ~2,2 m/s² trên trọng lực 9,8 m/s²
+#define STEP_TROUGH_MS2       10.2f   // Ngưỡng hạ xuống sau đỉnh để chuẩn bị bước tiếp theo
+#define STEP_MIN_INTERVAL_MS  270
+#define STEP_TROUGH_TIMEOUT_MS 1200
 static uint32_t stepCount = 0;
 static unsigned long lastStepTime = 0;
-static float prevAccelMag = 9.81f;
+static float smoothedAccelMag = 9.81f;
+static bool waitingForStepTrough = false;
+static bool stepCountingPaused = false;
 
 // ====================
 // Trạng thái phát hiện té ngã 3 giai đoạn (Chuẩn logic từ XIAO-nRF52840)
@@ -113,6 +116,19 @@ uint32_t AccelManager_getStepCount() {
   return stepCount;
 }
 
+void AccelManager_resetStepCount() {
+  stepCount = 0;
+  lastStepTime = 0;
+  smoothedAccelMag = 9.81f;
+  waitingForStepTrough = false;
+  stepCountingPaused = false;
+}
+
+void AccelManager_setStepCountingPaused(bool paused) {
+  stepCountingPaused = paused;
+  waitingForStepTrough = false;
+}
+
 // ====================
 // Truy xuất sự kiện và điều khiển phát hiện té ngã
 // ====================
@@ -161,15 +177,22 @@ bool AccelManager_isFallDetectionEnabled() {
 // Tính độ lớn gia tốc và đếm bước chân
 // ====================
 static void updatePedometer(float mag, unsigned long now) {
-  // Một bước = vượt ngưỡng đi lên, cách bước trước 280-1200ms (bước đầu tiên luôn tính)
-  if (mag > STEP_PEAK_MS2 && prevAccelMag <= STEP_PEAK_MS2) {
-    unsigned long sinceLastStep = now - lastStepTime;
-    if (lastStepTime == 0 || (sinceLastStep >= STEP_MIN_INTERVAL_MS && sinceLastStep <= STEP_MAX_INTERVAL_MS)) {
-      stepCount++;
-      lastStepTime = now;
+  if (stepCountingPaused) return;
+  smoothedAccelMag = smoothedAccelMag * 0.65f + mag * 0.35f;
+
+  // Chu trình Đỉnh -> Đáy (Peak-Trough): không bị đứng bộ đếm khi người dùng dừng nghỉ > 1.2s
+  if (!waitingForStepTrough) {
+    if (smoothedAccelMag > STEP_PEAK_MS2) {
+      unsigned long sinceLastStep = now - lastStepTime;
+      if (lastStepTime == 0 || sinceLastStep >= STEP_MIN_INTERVAL_MS) {
+        stepCount++;
+        lastStepTime = now;
+        waitingForStepTrough = true;
+      }
     }
+  } else if (smoothedAccelMag < STEP_TROUGH_MS2 || (now - lastStepTime) > STEP_TROUGH_TIMEOUT_MS) {
+    waitingForStepTrough = false;
   }
-  prevAccelMag = mag;
 }
 
 // ====================

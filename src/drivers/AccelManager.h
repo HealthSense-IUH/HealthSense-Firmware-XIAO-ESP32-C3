@@ -13,8 +13,10 @@ void AccelManager_process();
 void AccelManager_printDebug();
 void AccelManager_setMotionThreshold(uint8_t threshold);
 
-// Số bước đếm được từ lúc bật máy (peak detection)
+// Số bước đếm được từ lúc bật máy / bắt đầu buổi tập (peak detection)
 uint32_t AccelManager_getStepCount();
+void AccelManager_resetStepCount();
+void AccelManager_setStepCountingPaused(bool paused);
 
 // Phát hiện té ngã 3 giai đoạn: Rơi tự do -> Va chạm -> Bất động 1.5s (giống XIAO-nRF52840)
 bool AccelManager_popFallEvent();
