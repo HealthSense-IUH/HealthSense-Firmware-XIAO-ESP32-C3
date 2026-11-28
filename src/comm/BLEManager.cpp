@@ -21,6 +21,12 @@ static volatile unsigned long connectedAt = 0;
 // Hàm xử lý lệnh từ điện thoại, do DeviceStateManager đăng ký
 static void (*commandCallback)(const char* cmd) = nullptr;
 
+// Hàng đợi lệnh BLE: onWrite chạy trong BTC_TASK nên chỉ chép lệnh vào buffer,
+// BLEManager_loop() mới thực thi trong loop() chính để tránh deadlock bus I2C (Wire) với MAX30102/MPU6050
+static portMUX_TYPE bleCmdMux = portMUX_INITIALIZER_UNLOCKED;
+static char pendingBleCmd[64] = {0};
+static volatile bool hasPendingBleCmd = false;
+
 // ====================
 // Pin
 // ====================
@@ -117,19 +123,24 @@ class ServerCallbacks : public BLEServerCallbacks {
   }
 };
 
-// Điện thoại ghi lệnh vào characteristic WRITE
+// Điện thoại ghi lệnh vào characteristic WRITE (chạy trên Bluedroid BTC_TASK -> chỉ xếp hàng, không gọi I2C tại đây)
 class WriteCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* pChar) {
     std::string raw = pChar->getValue().c_str();
-    if (raw.empty() || commandCallback == nullptr) return;
+    if (raw.empty()) return;
 
-    // Bỏ '\n', '\r', khoảng trắng cuối
+    // Bỏ '\n', '\r', khoảng trắng đầu/cuối
     while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r' || raw.back() == ' '))
       raw.pop_back();
+    size_t first = raw.find_first_not_of(" \r\n");
+    if (first == std::string::npos) return;
+    raw.erase(0, first);
 
-    Serial.print("[BLE-RX] Nhận lệnh từ điện thoại: ");
-    Serial.println(raw.c_str());
-    commandCallback(raw.c_str());
+    portENTER_CRITICAL(&bleCmdMux);
+    strncpy(pendingBleCmd, raw.c_str(), sizeof(pendingBleCmd) - 1);
+    pendingBleCmd[sizeof(pendingBleCmd) - 1] = '\0';
+    hasPendingBleCmd = true;
+    portEXIT_CRITICAL(&bleCmdMux);
   }
 };
 
@@ -151,14 +162,18 @@ void BLEManager_begin() {
   BLEService* pService = pServer->createService(BLE_SERVICE_UUID);
 
   pCharacteristic = pService->createCharacteristic(BLE_DATA_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+#if defined(CONFIG_BLUEDROID_ENABLED)
   pCharacteristic->addDescriptor(new BLE2902());
+#endif
 
   BLECharacteristic* pWriteCharacteristic = pService->createCharacteristic(
       BLE_COMMAND_CHAR_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
   pWriteCharacteristic->setCallbacks(new WriteCallbacks());
 
   pReportCharacteristic = pService->createCharacteristic(BLE_REPORT_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+#if defined(CONFIG_BLUEDROID_ENABLED)
   pReportCharacteristic->addDescriptor(new BLE2902());
+#endif
 
   pService->start();
 
@@ -166,7 +181,9 @@ void BLEManager_begin() {
   BLEService* pBatteryService = pServer->createService(BLEUUID((uint16_t)BLE_BATTERY_SERVICE_UUID));
   pBatteryCharacteristic = pBatteryService->createCharacteristic(
       BLEUUID((uint16_t)BLE_BATTERY_LEVEL_UUID), BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+#if defined(CONFIG_BLUEDROID_ENABLED)
   pBatteryCharacteristic->addDescriptor(new BLE2902());
+#endif
   uint8_t initBatteryLevel = readBatteryLevel();
   pBatteryCharacteristic->setValue(&initBatteryLevel, 1);
   pBatteryService->start();
@@ -174,7 +191,8 @@ void BLEManager_begin() {
   BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
   pAdvertising->addServiceUUID(BLE_SERVICE_UUID);
   pAdvertising->addServiceUUID(BLEUUID((uint16_t)BLE_BATTERY_SERVICE_UUID));
-  pAdvertising->setScanResponse(false);
+  // Bật Scan Response để Android nhận đủ cả tên HuyWatch_XXXX lẫn 128-bit Service UUID (gói chính 31 byte không đủ chứa cả hai)
+  pAdvertising->setScanResponse(true);
   BLEDevice::startAdvertising();
 }
 
@@ -182,6 +200,20 @@ void BLEManager_begin() {
 // API gửi dữ liệu, sự kiện và đồng bộ offline
 // ====================
 void BLEManager_loop() {
+  if (hasPendingBleCmd) {
+    char cmdBuf[64];
+    portENTER_CRITICAL(&bleCmdMux);
+    strncpy(cmdBuf, pendingBleCmd, sizeof(cmdBuf) - 1);
+    cmdBuf[sizeof(cmdBuf) - 1] = '\0';
+    hasPendingBleCmd = false;
+    portEXIT_CRITICAL(&bleCmdMux);
+
+    Serial.print("[BLE-RX] Nhận lệnh từ điện thoại: ");
+    Serial.println(cmdBuf);
+    if (commandCallback != nullptr) {
+      commandCallback(cmdBuf);
+    }
+  }
   resyncOfflineSamples();
 }
 

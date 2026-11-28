@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include "comm/BLEManager.h"
 #include "config/BleProtocol.h"
+#include "drivers/AccelManager.h"
 #include "drivers/PPGManager.h"
 
 /*
@@ -68,8 +69,13 @@ static void startMeasurePhase(ScreeningPhase phase) {
   phaseStartTime = millis();
   resetAccumulator();
   PPGManager_wakeUp();
-  if (phase == PHASE1_MEASURE) PPGManager_setupPhase1();
-  else PPGManager_setupPhase2(!isSpo2Missed);  // Đã có SpO2 từ pha 1 thì chạy chế độ tiết kiệm pin
+  if (phase == PHASE1_MEASURE) {
+    PPGManager_setupPhase1();
+    AccelManager_startScreeningMotion();
+  } else {
+    AccelManager_stopScreeningMotion();
+    PPGManager_setupPhase2(!isSpo2Missed);  // Đã có SpO2 từ pha 1 thì chạy chế độ tiết kiệm pin
+  }
 }
 
 /** Chờ (cảm biến đã tắt) tới mốc offsetMs tính từ đầu chu kỳ. */
@@ -132,12 +138,14 @@ static void onPhase1Motion() {
   Serial.println("[SCREENING] Phát hiện chuyển động tay! Hủy phiên đo Pha 1...");
   // Không gửi R1 vì tín hiệu PPG đã bị méo mó/nhiễu do chuyển động
   PPGManager_shutDown();
+  AccelManager_stopScreeningMotion();
   screeningPhase = PHASE_NONE;
   screeningRetryCount = 0;
 }
 
 static void finishPhase1() {
   PPGManager_shutDown();
+  AccelManager_stopScreeningMotion();
   uint8_t avgBPM = averageBPM();
   uint8_t avgSpO2 = averageSpO2();
   phase1AvgSpO2 = avgSpO2;  // Các pha phụ báo lại SpO2 này
@@ -235,6 +243,7 @@ void AfibScreening_start() {
 }
 
 void AfibScreening_stop() {
+  AccelManager_stopScreeningMotion();
   screeningPhase = PHASE_NONE;
 }
 
