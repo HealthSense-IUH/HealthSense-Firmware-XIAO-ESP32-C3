@@ -44,8 +44,12 @@ static bool isLongPressHandled = false;
 static unsigned long ledWakeTime = 0;
 static bool isLEDOn = false;
 
-// Dò đeo tay khi IDLE
+// Dò đeo tay khi IDLE (chỉ kích hoạt sau khi kết nối BLE đủ 2 giây)
+static constexpr unsigned long BLE_CONNECT_MEASURE_DELAY_MS = 2000UL;
 static unsigned long lastWearCheck = 0;
+static bool wasBleConnected = false;
+static unsigned long bleConnectedAt = 0;
+static bool wearCheckPendingAfterConnect = false;
 
 // Hồi phục tim sau tập: trong 10 phút sau WORKOUT_STOP không tự đo / nhận lệnh sàng lọc AFib
 static unsigned long lastWorkoutEndTime = 0;
@@ -133,14 +137,22 @@ static bool inWorkoutCooldown() {
   return lastWorkoutEndTime > 0 && (millis() - lastWorkoutEndTime < WORKOUT_COOLDOWN_MS);
 }
 
-/** IDLE: mỗi 3 giây bật cảm biến chốc lát; thấy đang đeo thì tự vào sàng lọc (trừ lúc hồi phục sau tập). */
+/** IDLE: chỉ tự dò đeo tay sau khi kết nối BLE đủ 2 giây (chưa kết nối thì đứng yên ở IDLE). */
 static void idleLoop() {
+  if (!BLEManager_isConnected()) {
+    return;
+  }
   if (inWorkoutCooldown()) {
     PPGManager_shutDown();
     return;
   }
-  if (millis() - lastWearCheck < WEAR_CHECK_INTERVAL_MS) return;
-  lastWearCheck = millis();
+  unsigned long now = millis();
+  if (now - bleConnectedAt < BLE_CONNECT_MEASURE_DELAY_MS) {
+    return;
+  }
+  if (!wearCheckPendingAfterConnect && (now - lastWearCheck < WEAR_CHECK_INTERVAL_MS)) return;
+  wearCheckPendingAfterConnect = false;
+  lastWearCheck = now;
 
   PPGManager_wakeUp();
   delay(50);
@@ -161,6 +173,10 @@ void DeviceStateManager_begin(uint8_t buttonPin, uint8_t accelVdd) {
   pendingMode = MODE_TURN_ON;
   wakeButtonPin = buttonPin;
   accelVddPin = accelVdd;
+  lastWearCheck = 0;
+  wasBleConnected = false;
+  bleConnectedAt = 0;
+  wearCheckPendingAfterConnect = false;
   emergencyActive = false;
   emergencyCountdownActive = false;
   emergencyType = EMERGENCY_NONE;
@@ -317,6 +333,16 @@ void DeviceStateManager_loop() {
     currentMode = pendingMode;
     enterMode(currentMode);
   }
+
+  bool bleConnected = BLEManager_isConnected();
+  if (bleConnected && !wasBleConnected) {
+    bleConnectedAt = millis();
+    wearCheckPendingAfterConnect = true;
+  } else if (!bleConnected && wasBleConnected) {
+    bleConnectedAt = 0;
+    wearCheckPendingAfterConnect = false;
+  }
+  wasBleConnected = bleConnected;
 
   if (currentMode == MODE_IDLE) idleLoop();
   else if (currentMode == MODE_SCREENING) AfibScreening_loop();
