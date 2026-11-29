@@ -10,7 +10,26 @@
 static Adafruit_MPU6050 mpu;
 static bool mpuReady = false;
 static volatile bool isMoving = false;
-static uint8_t motionStatus;
+static uint8_t motionStatus = 0;
+static unsigned long lastRecentMotionMs = 0;
+
+// Giám sát cử động tay bằng phần mềm trong Pha 1 sàng lọc AFib (20 Hz).
+// Lưu ý: Không dùng ngắt Motion phần cứng của MPU6050 vì phải tắt High-Pass Filter để giữ 1g cho phát hiện té ngã;
+// khi tắt HPF, ngắt Motion phần cứng luôn so sánh cả trọng lực 1000mg > ngưỡng 16mg và kích hoạt giả liên tục!
+#define SCREENING_MOTION_SAMPLE_MS     50UL    // 20 Hz
+#define SCREENING_MOTION_SETTLE_MS     1500UL  // Chờ 1.5s đặt tay yên sau khi bấm đo
+#define SCREENING_DYNAMIC_MS2_THRESH   2.2f    // ~0.22g gia tốc động
+#define SCREENING_SPIKE_MS2_THRESH     3.5f    // ~0.36g giật/vung mạnh tức thời
+#define SCREENING_DELTA_MS2_THRESH     2.5f    // ~0.25g xoay/nghiêng cổ tay
+#define SCREENING_MOTION_STREAK_THRESH 2       // ~100ms liên tục
+static bool screeningMotionArmed = false;
+static unsigned long screeningMotionArmedAt = 0;
+static unsigned long screeningMotionLastSampleMs = 0;
+static bool screeningMotionHasPrev = false;
+static float screeningPrevAx = 0.0f;
+static float screeningPrevAy = 0.0f;
+static float screeningPrevAz = 0.0f;
+static uint8_t screeningMotionStreak = 0;
 
 // Đếm bước (peak-trough detection trên độ lớn gia tốc, không bị kẹt khi nghỉ > 1.2s)
 #define PEDOMETER_SAMPLE_MS   40      // 25Hz
@@ -50,14 +69,9 @@ static bool fallDetectionEnabled = true;
 static uint8_t fallMotionStreak = 0;
 #endif
 
-// ISR phải nằm trong IRAM trên ESP32 và chạy thật nhanh: chỉ bật cờ
 // ====================
-// Ngắt chuyển động và khởi tạo cảm biến
+// Khởi tạo cảm biến gia tốc
 // ====================
-static void IRAM_ATTR mpuInterruptHandler() {
-  isMoving = true;
-}
-
 bool AccelManager_begin(uint8_t intPin) {
   if (!mpu.begin()) {
     mpuReady = false;
@@ -67,9 +81,6 @@ bool AccelManager_begin(uint8_t intPin) {
 
   // Tắt lọc thông cao để giữ nguyên thành phần trọng lực 1g (cần thiết cho phát hiện rơi tự do 0g)
   mpu.setHighPassFilter(MPU6050_HIGHPASS_DISABLE);
-  // Ngưỡng (1-255) và thời gian tối thiểu (ms) của một lần vung tay; ngưỡng đổi theo chế độ qua setMotionThreshold
-  mpu.setMotionDetectionThreshold(MOTION_THRESHOLD_MEASURE);
-  mpu.setMotionDetectionDuration(20);
   // ±4g: đủ nhạy cho đi bộ / chạy / vung tay mà không bị chạm trần như ±2g
   mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
   // Lọc thông thấp phần cứng 21Hz
@@ -78,15 +89,12 @@ bool AccelManager_begin(uint8_t intPin) {
   mpu.setGyroStandby(true, true, true);
   mpu.setTemperatureStandby(true);
 
-  // Chân INT: chốt mức, active-high, báo khi có chuyển động
-  mpu.setInterruptPinLatch(true);
-  mpu.setInterruptPinPolarity(false);
-  mpu.setMotionInterrupt(true);
+  // Tắt ngắt Motion phần cứng (khi HPF tắt, trọng lực 1g sẽ kích ngắt giả liên tục gây hủy đo AFib ngay lập tức).
+  // Cử động tay khi đo sàng lọc được giám sát bằng phần mềm chính xác 20Hz trong AccelManager_process().
+  mpu.setMotionInterrupt(false);
+  (void)intPin;
 
-  pinMode(intPin, INPUT_PULLDOWN);
-  attachInterrupt(digitalPinToInterrupt(intPin), mpuInterruptHandler, RISING);
-
-  Serial.println("MPU6050 OK và đã bật Ngắt chuyển động!");
+  Serial.println("MPU6050 OK (giám sát cử động phần mềm 20Hz + té ngã 3 giai đoạn)!");
 #if HS_FALL_TEST_ENABLED
   Serial.printf("[FALL] 3-STAGE FALL DETECTION ARMED: FreeFall < %.2fg -> Impact >= %.2fg (600ms) -> Stillness %lums\n",
                 FALL_FREE_FALL_G, FALL_IMPACT_G, FALL_IMMOBILITY_WINDOW_MS);
@@ -97,19 +105,33 @@ bool AccelManager_begin(uint8_t intPin) {
 // ====================
 // Truy xuất chuyển động và số bước
 // ====================
-bool AccelManager_isMoving() { return isMoving; }
+bool AccelManager_isMoving() {
+  return lastRecentMotionMs > 0 && (millis() - lastRecentMotionMs) < 1500UL;
+}
 
 bool AccelManager_popMotionEvent() {
   bool motionEvent = false;
-  noInterrupts();
   if (isMoving) {
     motionEvent = true;
     isMoving = false;
   }
-  interrupts();
-  // Đọc thanh ghi trạng thái để nhả chân INT đang chốt
-  if (motionEvent) motionStatus = mpu.getMotionInterruptStatus();
   return motionEvent;
+}
+
+void AccelManager_startScreeningMotion() {
+  screeningMotionArmed = true;
+  screeningMotionArmedAt = millis();
+  screeningMotionLastSampleMs = 0;
+  screeningMotionHasPrev = false;
+  screeningMotionStreak = 0;
+  isMoving = false;
+}
+
+void AccelManager_stopScreeningMotion() {
+  screeningMotionArmed = false;
+  screeningMotionHasPrev = false;
+  screeningMotionStreak = 0;
+  isMoving = false;
 }
 
 uint32_t AccelManager_getStepCount() {
@@ -325,10 +347,44 @@ void AccelManager_process() {
     updatePedometer(mag, now);
   }
 
-  // Phát hiện cử động cánh tay qua gia tốc động lực (software fallback khi chân INT phần cứng chưa kích hoạt)
+  // Cập nhật trạng thái đang chuyển động gần đây (cho kiểm tra bất động khi SOS)
   float dynamicAccel = fabsf(mag - 9.80665f);
-  if (dynamicAccel > 2.2f) { // Chuyển động rung lắc / vung tay > ~0.22g
-    isMoving = true;
+  if (dynamicAccel > 1.5f) {
+    lastRecentMotionMs = now;
+  }
+
+  // Giám sát cử động tay 20Hz khi đang đo Pha 1 sàng lọc AFib (sau 1.5s ổn định)
+  if (screeningMotionArmed && (now - screeningMotionLastSampleMs >= SCREENING_MOTION_SAMPLE_MS)) {
+    screeningMotionLastSampleMs = now;
+    if ((now - screeningMotionArmedAt) < SCREENING_MOTION_SETTLE_MS || !screeningMotionHasPrev) {
+      screeningPrevAx = a.acceleration.x;
+      screeningPrevAy = a.acceleration.y;
+      screeningPrevAz = a.acceleration.z;
+      screeningMotionHasPrev = true;
+      screeningMotionStreak = 0;
+    } else {
+      float deltaAccel = fabsf(a.acceleration.x - screeningPrevAx) +
+                         fabsf(a.acceleration.y - screeningPrevAy) +
+                         fabsf(a.acceleration.z - screeningPrevAz);
+      screeningPrevAx = a.acceleration.x;
+      screeningPrevAy = a.acceleration.y;
+      screeningPrevAz = a.acceleration.z;
+
+      if (dynamicAccel >= SCREENING_SPIKE_MS2_THRESH) {
+        isMoving = true;
+        screeningMotionStreak = 0;
+        Serial.printf("[ACCEL] Screening motion spike: dyn=%.2f delta=%.2f m/s2\n", dynamicAccel, deltaAccel);
+      } else if (dynamicAccel >= SCREENING_DYNAMIC_MS2_THRESH || deltaAccel >= SCREENING_DELTA_MS2_THRESH) {
+        screeningMotionStreak++;
+        if (screeningMotionStreak >= SCREENING_MOTION_STREAK_THRESH) {
+          isMoving = true;
+          screeningMotionStreak = 0;
+          Serial.printf("[ACCEL] Screening motion sustained: dyn=%.2f delta=%.2f m/s2\n", dynamicAccel, deltaAccel);
+        }
+      } else {
+        screeningMotionStreak = 0;
+      }
+    }
   }
 #if HS_FALL_TEST_ENABLED
   float gMag = mag / 9.80665f;

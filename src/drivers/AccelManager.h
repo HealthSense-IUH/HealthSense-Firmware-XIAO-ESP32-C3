@@ -6,8 +6,10 @@
 // Cảm biến gia tốc MPU6050: ngắt vung tay (motion) và đếm bước khi tập
 bool AccelManager_begin(uint8_t intPin);
 bool AccelManager_isMoving();
-// true một lần cho mỗi ngắt chuyển động (đồng thời nhả chân INT đang chốt)
+// true một lần khi phát hiện cử động tay trong Pha 1 sàng lọc AFib
 bool AccelManager_popMotionEvent();
+void AccelManager_startScreeningMotion();
+void AccelManager_stopScreeningMotion();
 // Gọi mỗi vòng loop: đếm bước 25Hz; thử té ngã 100Hz nếu HS_FALL_TEST_ENABLED.
 void AccelManager_process();
 void AccelManager_printDebug();
