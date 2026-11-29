@@ -150,7 +150,7 @@ class WriteCallbacks : public BLECharacteristicCallbacks {
 void BLEManager_begin() {
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
-  char deviceName[20];
+  char deviceName[32];
   snprintf(deviceName, sizeof(deviceName), BLE_DEVICE_NAME_PREFIX "%02X%02X", mac[4], mac[5]);
 
   BLEDevice::init(deviceName);
@@ -191,7 +191,7 @@ void BLEManager_begin() {
   BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
   pAdvertising->addServiceUUID(BLE_SERVICE_UUID);
   pAdvertising->addServiceUUID(BLEUUID((uint16_t)BLE_BATTERY_SERVICE_UUID));
-  // Bật Scan Response để Android nhận đủ cả tên HuyWatch_XXXX lẫn 128-bit Service UUID (gói chính 31 byte không đủ chứa cả hai)
+  // Bật Scan Response để Android nhận đủ cả tên HealthSense_V1_XXXX lẫn 128-bit Service UUID (gói chính 31 byte không đủ chứa cả hai)
   pAdvertising->setScanResponse(true);
   BLEDevice::startAdvertising();
 }
